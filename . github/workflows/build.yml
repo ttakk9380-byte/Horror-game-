@@ -1,0 +1,87 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare project (handles an extra top-level folder in ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE"
+          DEST="$ROOT/proj"
+          mkdir -p "$DEST"
+
+          # Case 1: source files are already in the repository root.
+          if [[ -f "$ROOT/web/package.json" && -f "$ROOT/app/build.gradle" ]]; then
+            rsync -a --exclude='.git' --exclude='proj' --exclude='node_modules' --exclude='build' "$ROOT/" "$DEST/"
+          else
+            mapfile -t zips < <(find "$ROOT" -maxdepth 1 -type f -iname '*.zip' -printf '%p\n' | sort)
+            if [[ ${#zips[@]} -ne 1 ]]; then
+              echo "ERROR: expected exactly one project ZIP in repository root; found ${#zips[@]}"
+              exit 1
+            fi
+
+            EXTRACT="$ROOT/extracted_project"
+            mkdir -p "$EXTRACT"
+            unzip -q -o "${zips[0]}" -d "$EXTRACT"
+
+            # Find the actual project root, whether the ZIP contains
+            # web/ and app/ directly or wraps them in dl125/, project/, etc.
+            mapfile -t candidates < <(find "$EXTRACT" -type f -path '*/web/package.json' -printf '%h\n' | sed 's#/web$##' | while IFS= read -r d; do
+              [[ -f "$d/app/build.gradle" ]] && printf '%s\n' "$d"
+            done | sort -u)
+
+            if [[ ${#candidates[@]} -ne 1 ]]; then
+              echo "ERROR: could not identify exactly one project root in ZIP; found ${#candidates[@]}"
+              find "$EXTRACT" -maxdepth 4 -type f \( -path '*/web/package.json' -o -path '*/app/build.gradle' \) -print
+              exit 1
+            fi
+
+            PROJECT_ROOT="${candidates[0]}"
+            echo "Using project root: $PROJECT_ROOT"
+            rsync -a --exclude='.git' --exclude='node_modules' --exclude='build' "$PROJECT_ROOT/" "$DEST/"
+          fi
+
+          test -f "$DEST/web/package.json"
+          test -f "$DEST/app/build.gradle"
+          echo "Project layout OK: $DEST"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Bundle game (three.js + game code)
+        working-directory: proj/web
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+          test -s ../app/src/main/assets/bundle.js
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build debug APK
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeathLabyrinth-debug-apk
+          path: proj/app/build/outputs/apk/debug/*.apk
+          
